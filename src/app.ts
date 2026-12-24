@@ -35,9 +35,16 @@ const PAYOUT_HOLD_WINDOW_MINS = 30;
 // the resolver sees their own attribution-tagged join link (so Daily can measure their real
 // attendance); everyone else -- the poster, or a booking list mixing both roles -- sees the
 // plain, anonymous room link. The stored resolverJoinUrl/joinUrl fields never leave this service.
-function serializeBooking(booking: Booking, callerUserId: string) {
+// viewerRating is the caller's own rating of the session (null if they haven't rated it), so the
+// web can show "you rated this" instead of offering a rating form that would only 409
+function serializeBooking(booking: Booking, callerUserId: string, ratings: Rating[] = []) {
   const { resolverJoinUrl, ...rest } = booking;
-  return { ...rest, joinUrl: callerUserId === booking.resolverUserId ? resolverJoinUrl ?? booking.joinUrl : booking.joinUrl };
+  const mine = ratings.find((r) => r.bookingId === booking.id && r.raterUserId === callerUserId);
+  return {
+    ...rest,
+    joinUrl: callerUserId === booking.resolverUserId ? resolverJoinUrl ?? booking.joinUrl : booking.joinUrl,
+    viewerRating: mine ? mine.rating : null,
+  };
 }
 
 interface CreateRequestBody {
@@ -483,7 +490,8 @@ export function buildApp(
       return reply.code(403).send({ error: "not authorized to view this booking" });
     }
 
-    return reply.send(serializeBooking(booking, callerUserId));
+    const ratings = await resolutionRepository.listRatingsForBookings([booking.id]);
+    return reply.send(serializeBooking(booking, callerUserId, ratings));
   });
 
   app.get<{ Querystring: ListBookingsQuery }>("/bookings/my", async (request, reply) => {
@@ -505,7 +513,8 @@ export function buildApp(
     if (status) filters.status = status as BookingStatus;
 
     const bookings = await resolutionRepository.listBookings(filters);
-    return reply.send(bookings.map((b) => serializeBooking(b, callerUserId)));
+    const ratings = await resolutionRepository.listRatingsForBookings(bookings.map((b) => b.id));
+    return reply.send(bookings.map((b) => serializeBooking(b, callerUserId, ratings)));
   });
 
   app.post<{ Params: { id: string } }>("/bookings/:id/complete", async (request, reply) => {
