@@ -10,6 +10,9 @@ export interface CollectPaymentInput {
   recipientUserId: string;
 }
 
+// the payment was never completed (still pending), so there is nothing to refund
+export class PaymentNotRefundableError extends Error {}
+
 export type PayoutDecision = "release" | "withhold" | "hold";
 
 export interface PaymentClient {
@@ -76,6 +79,9 @@ export class HttpPaymentClient implements PaymentClient {
         body: JSON.stringify({}),
         signal: controller.signal,
       });
+      if (res.status === 409) {
+        throw new PaymentNotRefundableError(`payment ${paymentId} was never completed`);
+      }
       if (!res.ok) {
         throw new Error(`payment service returned ${res.status} refunding payment`);
       }
@@ -111,6 +117,8 @@ export class HttpPaymentClient implements PaymentClient {
 export class FakePaymentClient implements PaymentClient {
   public collectCalls: CollectPaymentInput[] = [];
   public refundCalls: string[] = [];
+  // test seam: payments that were never completed, so refunding them is refused
+  public unpaidPaymentIds = new Set<string>();
   public releasePayoutCalls: { paymentId: string; decision: PayoutDecision; holdUntil?: string }[] = [];
   private nextPaymentId = 1;
 
@@ -120,6 +128,7 @@ export class FakePaymentClient implements PaymentClient {
   }
 
   async refundPayment(paymentId: string): Promise<void> {
+    if (this.unpaidPaymentIds.has(paymentId)) throw new PaymentNotRefundableError(paymentId);
     this.refundCalls.push(paymentId);
   }
 
