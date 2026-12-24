@@ -827,6 +827,12 @@ export function buildApp(
       return reply.code(409).send({ error: `booking is already ${booking.status}` });
     }
 
+    // once the session has started it can only be completed, or settled on attendance after it
+    // ends; cancelling then would refund a session the poster may already have had
+    if (clock.now() >= new Date(booking.slotAt).getTime()) {
+      return reply.code(409).send({ error: "this session has already started, so it can't be cancelled" });
+    }
+
     // refund must not silently fail -- if it throws, the whole cancel request fails so it can
     // be retried, rather than leaving the booking cancelled with no refund attempted
     if (booking.paymentId) {

@@ -1447,6 +1447,11 @@ describe("POST /bookings/:id/complete", () => {
 });
 
 describe("POST /bookings/:id/cancel", () => {
+  // cancelling happens before the session, at today's real time
+  beforeEach(() => {
+    clock.now = realNow;
+  });
+
   it("cancels and refunds when a paymentId exists", async () => {
     const { app, paymentClient } = setup();
     const booking = await acceptAndBook(app);
@@ -2032,7 +2037,23 @@ describe("POST /internal/bookings/settle-overdue -- sessions nobody marked compl
   });
 });
 
+describe("POST /bookings/:id/cancel -- after the start", () => {
+  it("409s once the session has started, and doesn't refund", async () => {
+    const { app, paymentClient } = setup();
+    const booking = await acceptAndBook(app);
+    clock.now = () => new Date(booking.slotAt).getTime() + 60_000;
+    const res = await app.inject({ method: "POST", url: `/bookings/${booking.id}/cancel`, headers: { "x-user-id": POSTER } });
+    expect(res.statusCode).toBe(409);
+    expect(paymentClient.refundCalls).toEqual([]);
+  });
+});
+
 describe("POST /bookings/:id/cancel -- unpaid", () => {
+  // cancelling happens before the session, at today's real time
+  beforeEach(() => {
+    clock.now = realNow;
+  });
+
   it("cancels a booking whose payment was never completed instead of failing on the refund", async () => {
     const { app, paymentClient } = setup();
     const booking = await acceptAndBook(app);
