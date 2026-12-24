@@ -442,7 +442,7 @@ export function buildApp(
           referenceType: "booking",
           referenceId: booking.id,
           title: "Your request was accepted",
-          body: `Your resolution request for "${doubt.title}" was accepted -- your session is booked.`,
+          body: `Your resolution request for "${doubt.title}" was accepted. Your session is booked.`,
         });
       } catch (err) {
         request.log.warn({ bookingId: booking.id, err }, "notification failed, booking still accepted");
