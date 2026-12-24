@@ -95,6 +95,13 @@ export class DuplicateAcceptedRequestError extends Error {
 
 // thrown by createRating when the DB's unique index on bookings.id (one rating per booking)
 // rejects the write -- callers turn this into a clean 409, never a raw DB error
+export class DuplicatePendingRequestError extends Error {
+  constructor(doubtId: string) {
+    super(`resolver already has a pending request for doubt ${doubtId}`);
+    this.name = "DuplicatePendingRequestError";
+  }
+}
+
 export class DuplicateRatingError extends Error {
   constructor(bookingId: string) {
     super(`booking ${bookingId} has already been rated`);
@@ -103,6 +110,7 @@ export class DuplicateRatingError extends Error {
 }
 
 export interface ResolutionRepository {
+  // throws DuplicatePendingRequestError if this resolver already has a pending request for the doubt
   createRequest(input: CreateResolutionRequestInput): Promise<ResolutionRequest>;
   getRequestById(id: string): Promise<ResolutionRequest | null>;
   listRequests(filters: ResolutionRequestFilters): Promise<ResolutionRequest[]>;
@@ -139,6 +147,15 @@ export class InMemoryResolutionRepository implements ResolutionRepository {
   private ratingsByBooking = new Map<string, Rating>();
 
   async createRequest(input: CreateResolutionRequestInput): Promise<ResolutionRequest> {
+    for (const existing of this.requests.values()) {
+      if (
+        existing.doubtId === input.doubtId &&
+        existing.resolverUserId === input.resolverUserId &&
+        existing.status === "pending"
+      ) {
+        throw new DuplicatePendingRequestError(input.doubtId);
+      }
+    }
     const now = new Date().toISOString();
     const request: ResolutionRequest = {
       id: crypto.randomUUID(),

@@ -12,6 +12,7 @@ import {
   BookingFilters,
   BookingStatus,
   DuplicateAcceptedRequestError,
+  DuplicatePendingRequestError,
   DuplicateRatingError,
   InMemoryResolutionRepository,
   Rating,
@@ -204,13 +205,22 @@ export function buildApp(
       return reply.code(400).send({ error: "cannot send a resolution request for your own doubt" });
     }
 
-    const created = await resolutionRepository.createRequest({
-      doubtId,
-      resolverUserId: callerUserId,
-      durationMins,
-      amountCents,
-      proposedSlots: validSlots,
-    });
+    let created;
+    try {
+      created = await resolutionRepository.createRequest({
+        doubtId,
+        resolverUserId: callerUserId,
+        durationMins,
+        amountCents,
+        proposedSlots: validSlots,
+      });
+    } catch (err) {
+      if (err instanceof DuplicatePendingRequestError) {
+        request.log.warn({ doubtId }, "resolution request rejected: resolver already has a pending offer");
+        return reply.code(409).send({ error: "you already have a pending offer on this doubt" });
+      }
+      throw err;
+    }
     // best-effort enrichment -- a notification with the resolver's real name and the doubt's
     // title is far more useful than a bare "someone sent a request", but a lookup failure here
     // must never block request creation, same "degrades gracefully" rule as the notify() call
