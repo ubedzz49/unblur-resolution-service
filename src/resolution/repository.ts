@@ -137,6 +137,7 @@ export interface ResolutionRepository {
   cancelBooking(id: string): Promise<Booking | null>;
   // throws DuplicateRatingError if the booking already has a rating
   createRating(input: CreateRatingInput): Promise<Rating>;
+  listRatingsForBookings(bookingIds: string[]): Promise<Rating[]>;
 }
 
 // test-only -- avoids CI needing real Postgres
@@ -319,5 +320,12 @@ export class InMemoryResolutionRepository implements ResolutionRepository {
     };
     this.ratingsByBooking.set(input.bookingId, rating);
     return rating;
+  }
+
+  async listRatingsForBookings(bookingIds: string[]): Promise<Rating[]> {
+    return bookingIds.flatMap((id) => {
+      const rating = this.ratingsByBooking.get(id);
+      return rating ? [rating] : [];
+    });
   }
 }

@@ -327,6 +327,14 @@ export class PostgresResolutionRepository implements ResolutionRepository {
       throw err;
     }
   }
+
+  async listRatingsForBookings(bookingIds: string[]): Promise<Rating[]> {
+    if (bookingIds.length === 0) return [];
+    const result = await this.pool.query<RatingRow>(`SELECT * FROM ratings WHERE booking_id = ANY($1::uuid[])`, [
+      bookingIds,
+    ]);
+    return result.rows.map(toRating);
+  }
 }
 
 function isUniqueViolation(err: unknown): boolean {
