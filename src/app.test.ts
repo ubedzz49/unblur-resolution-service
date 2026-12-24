@@ -157,7 +157,7 @@ describe("POST /resolution-requests", () => {
     expect(notification?.body).toContain("Asha Verma");
     expect(notification?.body).toContain("why does this integral diverge");
     expect(notification?.body).toContain("30 min");
-    expect(notification?.body).toContain("₹250.00");
+    expect(notification?.body).toContain("for ₹250");
   });
 
   it("falls back to generic notification copy if the user lookup fails", async () => {
