@@ -213,6 +213,36 @@ describe("POST /resolution-requests", () => {
     expect(res.statusCode).toBe(201);
   });
 
+  it("409s a second pending offer from the same resolver on the same doubt", async () => {
+    const { app } = setup();
+    const send = () =>
+      app.inject({
+        method: "POST",
+        url: "/resolution-requests",
+        headers: { "x-user-id": RESOLVER },
+        payload: validCreateBody(),
+      });
+
+    expect((await send()).statusCode).toBe(201);
+    const second = await send();
+    expect(second.statusCode).toBe(409);
+    expect(second.json().error).toBe("you already have a pending offer on this doubt");
+  });
+
+  it("still lets a different resolver offer on the same doubt", async () => {
+    const { app } = setup();
+    const send = (userId: string) =>
+      app.inject({
+        method: "POST",
+        url: "/resolution-requests",
+        headers: { "x-user-id": userId },
+        payload: validCreateBody(),
+      });
+
+    expect((await send(RESOLVER)).statusCode).toBe(201);
+    expect((await send("another-resolver")).statusCode).toBe(201);
+  });
+
   it("404s when the doubt doesn't exist", async () => {
     const { app } = setup({ doubt: null });
     const res = await app.inject({
@@ -493,11 +523,12 @@ describe("GET /resolution-requests/:id", () => {
 async function createPendingRequest(
   app: ReturnType<typeof buildApp>,
   overrides: Partial<ReturnType<typeof validCreateBody>> = {},
+  resolverUserId: string = RESOLVER,
 ) {
   const res = await app.inject({
     method: "POST",
     url: "/resolution-requests",
-    headers: { "x-user-id": RESOLVER },
+    headers: { "x-user-id": resolverUserId },
     payload: { ...validCreateBody(), ...overrides },
   });
   return res.json();
@@ -773,7 +804,7 @@ describe("POST /resolution-requests/:id/accept", () => {
     const slotA = futureSlot();
     const slotB = futureSlot(2 * 60 * 60 * 1000);
     const firstRequest = await createPendingRequest(app, { proposedSlots: [slotA] });
-    const secondRequest = await createPendingRequest(app, { proposedSlots: [slotB] });
+    const secondRequest = await createPendingRequest(app, { proposedSlots: [slotB] }, "second-resolver");
 
     const acceptFirst = await app.inject({
       method: "POST",

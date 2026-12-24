@@ -7,6 +7,7 @@ import {
   CreateRatingInput,
   CreateResolutionRequestInput,
   DuplicateAcceptedRequestError,
+  DuplicatePendingRequestError,
   DuplicateRatingError,
   Rating,
   ResolutionRepository,
@@ -116,13 +117,19 @@ export class PostgresResolutionRepository implements ResolutionRepository {
   constructor(private pool: Pool) {}
 
   async createRequest(input: CreateResolutionRequestInput): Promise<ResolutionRequest> {
-    const result = await this.pool.query<RequestRow>(
-      `INSERT INTO resolution_requests (doubt_id, resolver_user_id, duration_mins, amount_cents, proposed_slots)
-       VALUES ($1, $2, $3, $4, $5)
-       RETURNING *`,
-      [input.doubtId, input.resolverUserId, input.durationMins, input.amountCents, JSON.stringify(input.proposedSlots)],
-    );
-    return toRequest(result.rows[0]);
+    try {
+      const result = await this.pool.query<RequestRow>(
+        `INSERT INTO resolution_requests (doubt_id, resolver_user_id, duration_mins, amount_cents, proposed_slots)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING *`,
+        [input.doubtId, input.resolverUserId, input.durationMins, input.amountCents, JSON.stringify(input.proposedSlots)],
+      );
+      return toRequest(result.rows[0]);
+    } catch (err) {
+      // the partial unique index on (doubt_id, resolver_user_id) WHERE status = 'pending'
+      if (isUniqueViolation(err)) throw new DuplicatePendingRequestError(input.doubtId);
+      throw err;
+    }
   }
 
   async getRequestById(id: string): Promise<ResolutionRequest | null> {
