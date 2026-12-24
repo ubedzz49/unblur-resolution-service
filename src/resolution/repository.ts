@@ -1,5 +1,6 @@
 export type ResolutionRequestStatus = "pending" | "accepted" | "rejected";
-export type BookingStatus = "scheduled" | "completed" | "cancelled";
+// missed: the slot passed and the resolver didn't attend enough of it, so the poster was refunded
+export type BookingStatus = "scheduled" | "completed" | "cancelled" | "missed";
 
 export interface ResolutionRequest {
   id: string;
@@ -135,6 +136,9 @@ export interface ResolutionRepository {
   listBookings(filters: BookingFilters): Promise<Booking[]>;
   completeBooking(id: string): Promise<Booking | null>;
   cancelBooking(id: string): Promise<Booking | null>;
+  markBookingMissed(id: string): Promise<Booking | null>;
+  // scheduled bookings whose booked time (slot plus duration) ended before the given time
+  listScheduledBookingsEndedBefore(before: Date): Promise<Booking[]>;
   // throws DuplicateRatingError if the booking already has a rating
   createRating(input: CreateRatingInput): Promise<Rating>;
   listRatingsForBookings(bookingIds: string[]): Promise<Rating[]>;
@@ -303,6 +307,20 @@ export class InMemoryResolutionRepository implements ResolutionRepository {
     const updated: Booking = { ...existing, status: "cancelled" };
     this.bookings.set(id, updated);
     return updated;
+  }
+
+  async markBookingMissed(id: string): Promise<Booking | null> {
+    const existing = this.bookings.get(id);
+    if (!existing) return null;
+    const updated: Booking = { ...existing, status: "missed" };
+    this.bookings.set(id, updated);
+    return updated;
+  }
+
+  async listScheduledBookingsEndedBefore(before: Date): Promise<Booking[]> {
+    return Array.from(this.bookings.values()).filter(
+      (b) => b.status === "scheduled" && new Date(b.slotAt).getTime() + b.durationMins * 60_000 < before.getTime(),
+    );
   }
 
   async createRating(input: CreateRatingInput): Promise<Rating> {

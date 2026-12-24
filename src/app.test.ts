@@ -1,5 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { buildApp } from "./app.js";
+import { clock } from "./clock.js";
+
+// most tests book a slot an hour or so ahead and complete it straight away; a week later every
+// such session is past its 90% mark. The completion-timing tests below set their own time.
+const realNow = clock.now;
+beforeEach(() => {
+  clock.now = () => Date.now() + 7 * 24 * 60 * 60 * 1000;
+});
+afterEach(() => {
+  clock.now = realNow;
+});
 import { Doubt, DoubtClient, FakeDoubtClient } from "./doubts/client.js";
 import { FakePaymentClient, PaymentClient } from "./payments/client.js";
 import { FakeStatsClient, StatsClient, ThrowingStatsClient } from "./stats/client.js";
@@ -595,7 +606,7 @@ describe("POST /resolution-requests/:id/accept", () => {
     expect(listRes.json()[0].joinUrl).toBe(booking.joinUrl);
   });
 
-  it("mints a resolver-specific join token, and only the resolver sees the tagged link", async () => {
+  it("mints a join token for each participant, and each sees only their own link", async () => {
     const { app, meetingClient } = setup();
     const slot = futureSlot();
     const created = await createPendingRequest(app, { proposedSlots: [slot] });
@@ -606,13 +617,16 @@ describe("POST /resolution-requests/:id/accept", () => {
       payload: { chosenSlot: slot },
     });
     const booking = acceptRes.json();
-    expect(meetingClient.mintTokenCalls).toEqual([{ providerRoomId: booking.providerRoomId, userId: RESOLVER }]);
+    expect(meetingClient.mintTokenCalls).toEqual([
+      { providerRoomId: booking.providerRoomId, userId: RESOLVER },
+      { providerRoomId: booking.providerRoomId, userId: POSTER },
+    ]);
 
     const posterView = await app.inject({ method: "GET", url: `/bookings/${booking.id}`, headers: { "x-user-id": POSTER } });
-    expect(posterView.json().joinUrl).toBe(booking.joinUrl);
+    expect(posterView.json().joinUrl).toMatch(new RegExp(`\\?t=fake-token-${POSTER}$`));
 
     const resolverView = await app.inject({ method: "GET", url: `/bookings/${booking.id}`, headers: { "x-user-id": RESOLVER } });
-    expect(resolverView.json().joinUrl).toBe(`${booking.joinUrl}?t=fake-token-${RESOLVER}`);
+    expect(resolverView.json().joinUrl).toMatch(new RegExp(`\\?t=fake-token-${RESOLVER}$`));
     expect(resolverView.json().joinUrl).not.toBe(posterView.json().joinUrl);
   });
 
@@ -1114,6 +1128,33 @@ describe("GET /bookings/my", () => {
       headers: { "x-user-id": POSTER },
     });
     expect(res.statusCode).toBe(400);
+  });
+});
+
+describe("POST /bookings/:id/complete -- timing", () => {
+  it("409s until 90% of the booked time has passed, saying when it can be completed", async () => {
+    const { app, repo } = setup();
+    const booking = await acceptAndBook(app);
+    const slotMs = new Date(booking.slotAt).getTime();
+    const ninetyPercentMs = slotMs + booking.durationMins * 60_000 * 0.9;
+
+    clock.now = () => ninetyPercentMs - 1000;
+    const early = await app.inject({ method: "POST", url: `/bookings/${booking.id}/complete`, headers: { "x-user-id": POSTER } });
+    expect(early.statusCode).toBe(409);
+    expect(early.json().completableAt).toBe(new Date(ninetyPercentMs).toISOString());
+    expect((await repo.getBookingById(booking.id))?.status).toBe("scheduled");
+
+    clock.now = () => ninetyPercentMs;
+    const onTime = await app.inject({ method: "POST", url: `/bookings/${booking.id}/complete`, headers: { "x-user-id": POSTER } });
+    expect(onTime.statusCode).toBe(200);
+  });
+
+  it("tells the web app when a booking can be completed", async () => {
+    const { app } = setup();
+    const booking = await acceptAndBook(app);
+    const res = await app.inject({ method: "GET", url: `/bookings/${booking.id}`, headers: { "x-user-id": POSTER } });
+    const expected = new Date(new Date(booking.slotAt).getTime() + booking.durationMins * 60_000 * 0.9).toISOString();
+    expect(res.json().completableAt).toBe(expected);
   });
 });
 
@@ -1893,5 +1934,111 @@ describe("log level management", () => {
       payload: { level: "verbose" },
     });
     expect(res.statusCode).toBe(400);
+  });
+});
+
+describe("POST /internal/bookings/settle-overdue -- sessions nobody marked complete", () => {
+  const TOKEN = "sweep-token";
+
+  function sweepSetup() {
+    const repo = new InMemoryResolutionRepository();
+    const doubtClient = new FakeDoubtClient();
+    doubtClient.seed(openDoubt());
+    const paymentClient = new FakePaymentClient();
+    const statsClient = new FakeStatsClient();
+    const meetingClient = new FakeMeetingClient();
+    const notificationClient = new FakeNotificationClient();
+    const app = buildApp(
+      repo,
+      doubtClient,
+      paymentClient,
+      statsClient,
+      meetingClient,
+      notificationClient,
+      new FakeAiNotesClient(),
+      TOKEN,
+    );
+    const sweep = () =>
+      app.inject({ method: "POST", url: "/internal/bookings/settle-overdue", headers: { "x-internal-service-token": TOKEN } });
+    return { app, repo, paymentClient, statsClient, meetingClient, notificationClient, sweep };
+  }
+
+  function at(booking: { slotAt: string; durationMins: number }, minsAfterEnd: number) {
+    const end = new Date(booking.slotAt).getTime() + booking.durationMins * 60_000;
+    clock.now = () => end + minsAfterEnd * 60_000;
+  }
+
+  it("leaves a booking alone until 15 minutes after its slot ends", async () => {
+    const { app, repo, sweep } = sweepSetup();
+    const booking = await acceptAndBook(app);
+    at(booking, 14);
+    expect((await sweep()).json().missed).toEqual([]);
+    expect((await repo.getBookingById(booking.id))?.status).toBe("scheduled");
+  });
+
+  it("completes and pays a resolver who stayed, even though the poster never pressed Complete", async () => {
+    const { app, repo, paymentClient, statsClient, meetingClient, sweep } = sweepSetup();
+    const booking = await acceptAndBook(app);
+    meetingClient.attendedSecondsByRoom.set(booking.providerRoomId, booking.durationMins * 60);
+    at(booking, 16);
+
+    expect((await sweep()).json().completed).toEqual([booking.id]);
+    expect((await repo.getBookingById(booking.id))?.status).toBe("completed");
+    expect(paymentClient.releasePayoutCalls.map((c) => c.decision)).toEqual(["hold"]);
+    expect(statsClient.calls).toHaveLength(1);
+    expect(paymentClient.refundCalls).toEqual([]);
+  });
+
+  it("marks a booking missed and refunds the poster when the resolver didn't attend", async () => {
+    const { app, repo, paymentClient, meetingClient, notificationClient, sweep } = sweepSetup();
+    const booking = await acceptAndBook(app);
+    meetingClient.attendedSecondsByRoom.set(booking.providerRoomId, 60);
+    at(booking, 16);
+
+    expect((await sweep()).json().missed).toEqual([booking.id]);
+    expect((await repo.getBookingById(booking.id))?.status).toBe("missed");
+    expect(paymentClient.refundCalls).toEqual([booking.paymentId]);
+    expect(paymentClient.releasePayoutCalls).toEqual([]);
+    const missed = notificationClient.calls.filter((c) => c.type === "booking_missed").map((c) => c.userId);
+    expect(missed.sort()).toEqual([POSTER, RESOLVER].sort());
+  });
+
+  it("cancels a booking that was never paid for, without a refund", async () => {
+    const { app, repo, paymentClient, sweep } = sweepSetup();
+    const booking = await acceptAndBook(app);
+    paymentClient.unpaidPaymentIds.add(booking.paymentId);
+    at(booking, 16);
+
+    expect((await sweep()).json().cancelled).toEqual([booking.id]);
+    expect((await repo.getBookingById(booking.id))?.status).toBe("cancelled");
+    expect(paymentClient.refundCalls).toEqual([]);
+  });
+
+  it("is a no-op on a second run", async () => {
+    const { app, paymentClient, meetingClient, sweep } = sweepSetup();
+    const booking = await acceptAndBook(app);
+    meetingClient.attendedSecondsByRoom.set(booking.providerRoomId, 0);
+    at(booking, 16);
+    await sweep();
+    const second = (await sweep()).json();
+    expect(second).toEqual({ completed: [], missed: [], cancelled: [], failed: [] });
+    expect(paymentClient.refundCalls).toHaveLength(1);
+  });
+
+  it("needs the internal token", async () => {
+    const { app } = sweepSetup();
+    const res = await app.inject({ method: "POST", url: "/internal/bookings/settle-overdue" });
+    expect(res.statusCode).toBe(401);
+  });
+});
+
+describe("POST /bookings/:id/cancel -- unpaid", () => {
+  it("cancels a booking whose payment was never completed instead of failing on the refund", async () => {
+    const { app, paymentClient } = setup();
+    const booking = await acceptAndBook(app);
+    paymentClient.unpaidPaymentIds.add(booking.paymentId);
+    const res = await app.inject({ method: "POST", url: `/bookings/${booking.id}/cancel`, headers: { "x-user-id": POSTER } });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().status).toBe("cancelled");
   });
 });
