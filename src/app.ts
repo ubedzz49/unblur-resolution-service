@@ -1,8 +1,9 @@
 import { formatRupees } from "./money.js";
 import Fastify, { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { logger } from "./logger.js";
+import { clock } from "./clock.js";
 import { DoubtClient, FakeDoubtClient } from "./doubts/client.js";
-import { FakePaymentClient, PaymentClient } from "./payments/client.js";
+import { FakePaymentClient, PaymentClient, PaymentNotRefundableError } from "./payments/client.js";
 import { FakeStatsClient, StatsClient } from "./stats/client.js";
 import { FakeMeetingClient, MeetingClient } from "./meetings/client.js";
 import { FakeNotificationClient, NotificationClient } from "./notifications/client.js";
@@ -27,14 +28,24 @@ const MAX_DURATION_MINS = 480;
 // withheld rather than released -- prevents a resolver from banking paid minutes for a session
 // they barely attended
 const MIN_ATTENDANCE_RATIO = 0.9;
+
+// A session can be marked complete once 90% of its booked time has passed, the same share the
+// resolver has to attend to be paid. Completing earlier ended the call and failed the payout of
+// a resolver who was still on it.
+export function completableAt(booking: Pick<Booking, "slotAt" | "durationMins">): Date {
+  return new Date(new Date(booking.slotAt).getTime() + booking.durationMins * 60_000 * MIN_ATTENDANCE_RATIO);
+}
 // released payouts sit held for this long after completion before Payment Service actually pays
 // out, giving the poster a window to file a complaint (see Payment Service's hold-sweep)
 const PAYOUT_HOLD_WINDOW_MINS = 30;
+// how long after a slot ends before an unfinished booking is settled automatically: the same
+// buffer the video room stays open past the slot, so a running call is never cut off
+export const MISSED_GRACE_MINS = 15;
 
 
-// the resolver sees their own attribution-tagged join link (so Daily can measure their real
-// attendance); everyone else -- the poster, or a booking list mixing both roles -- sees the
-// plain, anonymous room link. The stored resolverJoinUrl/joinUrl fields never leave this service.
+// the resolver sees their own attribution-tagged join link (so their real attendance can be
+// measured); everyone else sees joinUrl, which for bookings made since recording started is the
+// poster's own tagged link. The stored resolverJoinUrl/joinUrl fields never leave this service.
 // viewerRating is the caller's own rating of the session (null if they haven't rated it), so the
 // web can show "you rated this" instead of offering a rating form that would only 409
 function serializeBooking(booking: Booking, callerUserId: string, ratings: Rating[] = []) {
@@ -44,6 +55,7 @@ function serializeBooking(booking: Booking, callerUserId: string, ratings: Ratin
     ...rest,
     joinUrl: callerUserId === booking.resolverUserId ? resolverJoinUrl ?? booking.joinUrl : booking.joinUrl,
     viewerRating: mine ? mine.rating : null,
+    completableAt: completableAt(booking).toISOString(),
   };
 }
 
@@ -391,16 +403,25 @@ export function buildApp(
           request.log.warn({ bookingId: booking.id, err }, "minting resolver join token failed, falling back to plain joinUrl");
         }
 
+        // the poster's link is tagged with their id too, so the call, its recording and the
+        // transcript know who they are; the plain link joins them as an anonymous guest
+        let posterJoinUrl = room.joinUrl;
+        try {
+          posterJoinUrl = await meetingClient.mintJoinToken(room.providerRoomId, room.joinUrl, callerUserId, room.expiresAt);
+        } catch (err) {
+          request.log.warn({ bookingId: booking.id, err }, "minting poster join token failed, falling back to plain joinUrl");
+        }
+
         const withMeeting = await resolutionRepository.setBookingMeetingInfo(
           booking.id,
           room.providerRoomId,
-          room.joinUrl,
+          posterJoinUrl,
           resolverJoinUrl,
         );
 
         finalBooking =
           withMeeting ??
-          { ...(withPayment ?? { ...booking, paymentId }), providerRoomId: room.providerRoomId, joinUrl: room.joinUrl, resolverJoinUrl };
+          { ...(withPayment ?? { ...booking, paymentId }), providerRoomId: room.providerRoomId, joinUrl: posterJoinUrl, resolverJoinUrl };
       } catch (err) {
         request.log.error({ bookingId: booking.id, requestId: resolutionRequest.id, err }, "accept failed after booking was created -- rolling back");
         try {
@@ -517,6 +538,171 @@ export function buildApp(
     return reply.send(bookings.map((b) => serializeBooking(b, callerUserId, ratings)));
   });
 
+  // Everything that follows a session being completed, whether the poster pressed Complete or
+  // the missed-session sweep found the resolver attended: close the room, record attendance,
+  // credit minutes and hold (or withhold) the payout, notify both people and start AI notes.
+  async function settleCompletedBooking(booking: Booking, log: FastifyBaseLogger): Promise<Booking | null> {
+    const updated = await resolutionRepository.completeBooking(booking.id);
+    if (!updated) return null;
+
+    // same graceful-degradation rule as stats below -- tearing down the room is cleanup, not a
+    // reason to fail a completion that already happened
+    if (booking.providerRoomId) {
+      try {
+        await meetingClient.endRoom(booking.providerRoomId);
+      } catch (err) {
+        log.warn({ bookingId: booking.id, err }, "ending meeting room failed, booking still completed");
+      }
+    }
+
+    // under-time discount rule: a resolver who didn't actually attend at least 90% of the
+    // booked duration gets neither the minutesResolved credit nor the payout. A failed/missing
+    // attendance lookup fails safe to 0 attended seconds -- never credit or pay on an unverified
+    // number.
+    let attendedSeconds = 0;
+    if (booking.providerRoomId) {
+      try {
+        attendedSeconds = await meetingClient.getAttendedSeconds(booking.providerRoomId, booking.resolverUserId);
+      } catch (err) {
+        log.warn({ bookingId: booking.id, err }, "attendance lookup failed, treating as 0 attended seconds");
+      }
+    }
+    const attendanceRatio = booking.durationMins > 0 ? attendedSeconds / (booking.durationMins * 60) : 0;
+    await resolutionRepository.setBookingAttendance(booking.id, attendedSeconds, attendanceRatio);
+    const attendedEnough = attendanceRatio >= MIN_ATTENDANCE_RATIO;
+
+    // stats update degrades gracefully -- see stats/client.ts's comment. never let this block
+    // or fail the completion itself. Skipped entirely under the discount rule above.
+    if (attendedEnough) {
+      try {
+        await statsClient.incrementMinutesResolved(booking.resolverUserId, booking.durationMins);
+      } catch (err) {
+        log.warn({ bookingId: booking.id, err }, "stats update failed, booking still completed");
+      }
+    }
+
+    if (booking.paymentId) {
+      try {
+        if (attendedEnough) {
+          // released, not paid immediately -- Payment Service holds it for
+          // PAYOUT_HOLD_WINDOW_MINS so a poster's complaint filed in that window can still stop it
+          const holdUntil = new Date(Date.now() + PAYOUT_HOLD_WINDOW_MINS * 60_000).toISOString();
+          await paymentClient.releasePayout(booking.paymentId, "hold", holdUntil);
+        } else {
+          await paymentClient.releasePayout(booking.paymentId, "withhold");
+        }
+      } catch (err) {
+        log.warn({ bookingId: booking.id, err }, "releasing payout failed, booking still completed");
+      }
+    }
+
+    for (const userId of [booking.posterUserId, booking.resolverUserId]) {
+      try {
+        await notificationClient.notify({
+          userId,
+          type: "booking_completed",
+          referenceType: "booking",
+          referenceId: booking.id,
+          title: "Session completed",
+        });
+      } catch (err) {
+        log.warn({ bookingId: booking.id, userId, err }, "notification failed, booking still completed");
+      }
+    }
+
+    // fire-and-forget -- notes generation runs regardless of attendance/payout outcome, and a
+    // failure here is never a reason to hold up or revert a completion that already happened
+    aiNotesClient
+      .trigger("booking", booking.id, [booking.posterUserId, booking.resolverUserId], booking.providerRoomId ?? undefined)
+      .catch((err) => log.warn({ bookingId: booking.id, err }, "ai notes trigger failed, booking still completed"));
+
+    log.info({ bookingId: booking.id }, "booking completed");
+    return { ...updated, attendedSeconds, attendanceRatio };
+  }
+
+  // A booking whose slot ended over MISSED_GRACE_MINS ago and that nobody marked complete is
+  // settled on attendance alone:
+  // - the resolver stayed 90% of the slot: completed as usual, so they are paid even when the
+  //   poster never turned up or forgot to press Complete;
+  // - the resolver didn't: "missed", the poster gets a full refund and the resolver nothing;
+  // - it was never paid for: cancelled.
+  async function settleOverdueBooking(booking: Booking, log: FastifyBaseLogger): Promise<"completed" | "missed" | "cancelled"> {
+    if (!booking.paymentId) {
+      await resolutionRepository.cancelBooking(booking.id);
+      return "cancelled";
+    }
+
+    // unlike a manual completion, an unknown attendance is not treated as zero here: that would
+    // refund a session that may have happened. The booking is left for the next sweep instead.
+    const attendedSeconds = booking.providerRoomId
+      ? await meetingClient.getAttendedSeconds(booking.providerRoomId, booking.resolverUserId)
+      : 0;
+    const attendanceRatio = booking.durationMins > 0 ? attendedSeconds / (booking.durationMins * 60) : 0;
+    if (attendanceRatio >= MIN_ATTENDANCE_RATIO) {
+      await settleCompletedBooking(booking, log);
+      return "completed";
+    }
+
+    try {
+      await paymentClient.refundPayment(booking.paymentId);
+    } catch (err) {
+      if (!(err instanceof PaymentNotRefundableError)) throw err;
+      await resolutionRepository.cancelBooking(booking.id);
+      await notifyQuietly(log, booking.posterUserId, booking.id, "Booking cancelled", "The session time passed before the payment was completed.");
+      return "cancelled";
+    }
+
+    await resolutionRepository.setBookingAttendance(booking.id, attendedSeconds, attendanceRatio);
+    await resolutionRepository.markBookingMissed(booking.id);
+    if (booking.providerRoomId) {
+      await meetingClient.endRoom(booking.providerRoomId).catch((err) => log.warn({ bookingId: booking.id, err }, "ending room failed"));
+    }
+    await notifyQuietly(
+      log,
+      booking.posterUserId,
+      booking.id,
+      "Your resolver didn't make it",
+      "They missed most of the session, so we've refunded you in full. You can post the doubt again any time.",
+    );
+    await notifyQuietly(
+      log,
+      booking.resolverUserId,
+      booking.id,
+      "You missed a session",
+      "You attended less than 90% of a booked session, so the poster was refunded and there is no payout for it.",
+    );
+    return "missed";
+  }
+
+  async function notifyQuietly(log: FastifyBaseLogger, userId: string, bookingId: string, title: string, body: string) {
+    try {
+      await notificationClient.notify({ userId, type: "booking_missed", referenceType: "booking", referenceId: bookingId, title, body });
+    } catch (err) {
+      log.warn({ bookingId, userId, err }, "notification failed");
+    }
+  }
+
+  app.post("/internal/bookings/settle-overdue", async (request, reply) => {
+    const before = new Date(clock.now() - MISSED_GRACE_MINS * 60_000);
+    const overdue = await resolutionRepository.listScheduledBookingsEndedBefore(before);
+    const result: Record<"completed" | "missed" | "cancelled" | "failed", string[]> = {
+      completed: [],
+      missed: [],
+      cancelled: [],
+      failed: [],
+    };
+    for (const booking of overdue) {
+      try {
+        result[await settleOverdueBooking(booking, request.log)].push(booking.id);
+      } catch (err) {
+        request.log.warn({ bookingId: booking.id, err }, "settling overdue booking failed, will retry next sweep");
+        result.failed.push(booking.id);
+      }
+    }
+    if (overdue.length > 0) request.log.info(result, "overdue bookings settled");
+    return reply.send(result);
+  });
+
   app.post<{ Params: { id: string } }>("/bookings/:id/complete", async (request, reply) => {
     const callerUserId = requireUserId(request);
     if (!callerUserId) {
@@ -536,84 +722,19 @@ export function buildApp(
       return reply.code(409).send({ error: `booking is already ${booking.status}` });
     }
 
-    const updated = await resolutionRepository.completeBooking(booking.id);
-    if (!updated) {
+    const earliest = completableAt(booking);
+    if (clock.now() < earliest.getTime()) {
+      return reply.code(409).send({
+        error: "this session can be marked complete once 90% of its time has passed",
+        completableAt: earliest.toISOString(),
+      });
+    }
+
+    const settled = await settleCompletedBooking(booking, request.log);
+    if (!settled) {
       return reply.code(404).send({ error: "booking not found" });
     }
-
-    // same graceful-degradation rule as stats below -- tearing down the room is cleanup, not a
-    // reason to fail a completion that already happened
-    if (booking.providerRoomId) {
-      try {
-        await meetingClient.endRoom(booking.providerRoomId);
-      } catch (err) {
-        request.log.warn({ bookingId: booking.id, err }, "ending meeting room failed, booking still completed");
-      }
-    }
-
-    // under-time discount rule: a resolver who didn't actually attend at least 90% of the
-    // booked duration gets neither the minutesResolved credit nor the payout. A failed/missing
-    // attendance lookup fails safe to 0 attended seconds -- never credit or pay on an unverified
-    // number.
-    let attendedSeconds = 0;
-    if (booking.providerRoomId) {
-      try {
-        attendedSeconds = await meetingClient.getAttendedSeconds(booking.providerRoomId, booking.resolverUserId);
-      } catch (err) {
-        request.log.warn({ bookingId: booking.id, err }, "attendance lookup failed, treating as 0 attended seconds");
-      }
-    }
-    const attendanceRatio = booking.durationMins > 0 ? attendedSeconds / (booking.durationMins * 60) : 0;
-    await resolutionRepository.setBookingAttendance(booking.id, attendedSeconds, attendanceRatio);
-    const attendedEnough = attendanceRatio >= MIN_ATTENDANCE_RATIO;
-
-    // stats update degrades gracefully -- see stats/client.ts's comment. never let this block
-    // or fail the completion itself. Skipped entirely under the discount rule above.
-    if (attendedEnough) {
-      try {
-        await statsClient.incrementMinutesResolved(booking.resolverUserId, booking.durationMins);
-      } catch (err) {
-        request.log.warn({ bookingId: booking.id, err }, "stats update failed, booking still completed");
-      }
-    }
-
-    if (booking.paymentId) {
-      try {
-        if (attendedEnough) {
-          // released, not paid immediately -- Payment Service holds it for
-          // PAYOUT_HOLD_WINDOW_MINS so a poster's complaint filed in that window can still stop it
-          const holdUntil = new Date(Date.now() + PAYOUT_HOLD_WINDOW_MINS * 60_000).toISOString();
-          await paymentClient.releasePayout(booking.paymentId, "hold", holdUntil);
-        } else {
-          await paymentClient.releasePayout(booking.paymentId, "withhold");
-        }
-      } catch (err) {
-        request.log.warn({ bookingId: booking.id, err }, "releasing payout failed, booking still completed");
-      }
-    }
-
-    for (const userId of [booking.posterUserId, booking.resolverUserId]) {
-      try {
-        await notificationClient.notify({
-          userId,
-          type: "booking_completed",
-          referenceType: "booking",
-          referenceId: booking.id,
-          title: "Session completed",
-        });
-      } catch (err) {
-        request.log.warn({ bookingId: booking.id, userId, err }, "notification failed, booking still completed");
-      }
-    }
-
-    // fire-and-forget -- notes generation runs regardless of attendance/payout outcome, and a
-    // failure here is never a reason to hold up or revert a completion that already happened
-    aiNotesClient
-      .trigger("booking", booking.id, [booking.posterUserId, booking.resolverUserId], booking.providerRoomId ?? undefined)
-      .catch((err) => request.log.warn({ bookingId: booking.id, err }, "ai notes trigger failed, booking still completed"));
-
-    request.log.info({ bookingId: booking.id }, "booking completed");
-    return reply.send(serializeBooking({ ...updated, attendedSeconds, attendanceRatio }, callerUserId));
+    return reply.send(serializeBooking(settled, callerUserId));
   });
 
   app.post<{ Params: { id: string }; Body: RateBookingBody }>("/bookings/:id/rate", async (request, reply) => {
@@ -706,10 +827,21 @@ export function buildApp(
       return reply.code(409).send({ error: `booking is already ${booking.status}` });
     }
 
+    // once the session has started it can only be completed, or settled on attendance after it
+    // ends; cancelling then would refund a session the poster may already have had
+    if (clock.now() >= new Date(booking.slotAt).getTime()) {
+      return reply.code(409).send({ error: "this session has already started, so it can't be cancelled" });
+    }
+
     // refund must not silently fail -- if it throws, the whole cancel request fails so it can
     // be retried, rather than leaving the booking cancelled with no refund attempted
     if (booking.paymentId) {
-      await paymentClient.refundPayment(booking.paymentId);
+      try {
+        await paymentClient.refundPayment(booking.paymentId);
+      } catch (err) {
+        // a booking that was never paid for has nothing to refund and can still be cancelled
+        if (!(err instanceof PaymentNotRefundableError)) throw err;
+      }
     }
 
     const updated = await resolutionRepository.cancelBooking(booking.id);
