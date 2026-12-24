@@ -309,6 +309,24 @@ export class PostgresResolutionRepository implements ResolutionRepository {
     return result.rows[0] ? toBooking(result.rows[0]) : null;
   }
 
+  async markBookingMissed(id: string): Promise<Booking | null> {
+    const result = await this.pool.query<BookingRow>(
+      `UPDATE bookings SET status = 'missed' WHERE id = $1 AND status = 'scheduled' RETURNING *`,
+      [id],
+    );
+    return result.rows[0] ? toBooking(result.rows[0]) : null;
+  }
+
+  async listScheduledBookingsEndedBefore(before: Date): Promise<Booking[]> {
+    const result = await this.pool.query<BookingRow>(
+      `SELECT * FROM bookings
+       WHERE status = 'scheduled' AND slot_at + duration_mins * interval '1 minute' < $1
+       ORDER BY slot_at LIMIT 100`,
+      [before.toISOString()],
+    );
+    return result.rows.map(toBooking);
+  }
+
   async createRating(input: CreateRatingInput): Promise<Rating> {
     try {
       const result = await this.pool.query<RatingRow>(

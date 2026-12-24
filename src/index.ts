@@ -35,6 +35,19 @@ runMigrations(dbPool)
       process.env.INTERNAL_SERVICE_TOKEN,
       new HttpUserClient(),
     );
+    // settles bookings whose slot passed without anyone marking them complete, once a minute.
+    // An in-process timer like the payout hold sweep: settling is idempotent (a booking leaves
+    // "scheduled" the moment it is settled), so a second instance doing the same is harmless.
+    setInterval(() => {
+      app
+        .inject({
+          method: "POST",
+          url: "/internal/bookings/settle-overdue",
+          headers: { "x-internal-service-token": process.env.INTERNAL_SERVICE_TOKEN ?? "" },
+        })
+        .catch((err) => logger.error({ err }, "overdue booking sweep failed"));
+    }, 60_000);
+
     return app.listen({ port, host: "0.0.0.0" }).then(() => app.log.info({ port }, "resolution-service listening"));
   })
   .catch((err) => {
