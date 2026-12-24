@@ -1,3 +1,4 @@
+import { formatRupees } from "./money.js";
 import Fastify, { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { logger } from "./logger.js";
 import { DoubtClient, FakeDoubtClient } from "./doubts/client.js";
@@ -30,15 +31,10 @@ const MIN_ATTENDANCE_RATIO = 0.9;
 // out, giving the poster a window to file a complaint (see Payment Service's hold-sweep)
 const PAYOUT_HOLD_WINDOW_MINS = 30;
 
+
 // the resolver sees their own attribution-tagged join link (so Daily can measure their real
 // attendance); everyone else -- the poster, or a booking list mixing both roles -- sees the
 // plain, anonymous room link. The stored resolverJoinUrl/joinUrl fields never leave this service.
-// no currency-formatting convention exists elsewhere in this codebase yet -- same plain rupee
-// string Payment Service uses for its own notification copy
-function formatAmount(amountCents: number): string {
-  return `₹${(amountCents / 100).toFixed(2)}`;
-}
-
 function serializeBooking(booking: Booking, callerUserId: string) {
   const { resolverJoinUrl, ...rest } = booking;
   return { ...rest, joinUrl: callerUserId === booking.resolverUserId ? resolverJoinUrl ?? booking.joinUrl : booking.joinUrl };
@@ -240,7 +236,7 @@ export function buildApp(
         referenceType: "resolutionRequest",
         referenceId: created.id,
         title: "New resolution request",
-        body: `${resolverName} wants to resolve "${doubt.title}" -- ${durationMins} min for ${formatAmount(amountCents)}`,
+        body: `${resolverName} wants to resolve "${doubt.title}": ${durationMins} min for ${formatRupees(amountCents)}`,
       });
     } catch (err) {
       request.log.warn({ requestId: created.id, err }, "notification failed, request still created");
