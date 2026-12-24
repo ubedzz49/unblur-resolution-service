@@ -1521,6 +1521,27 @@ describe("POST /bookings/:id/rate", () => {
     expect(rating.feedbackText).toBe("great session");
   });
 
+  it("returns the caller's own rating on the booking as viewerRating, null for anyone who hasn't rated", async () => {
+    const { app } = setup();
+    const booking = await acceptBookAndComplete(app);
+    const before = await app.inject({ method: "GET", url: `/bookings/${booking.id}`, headers: { "x-user-id": POSTER } });
+    expect(before.json().viewerRating).toBeNull();
+
+    await app.inject({
+      method: "POST",
+      url: `/bookings/${booking.id}/rate`,
+      headers: { "x-user-id": POSTER },
+      payload: { rating: 4 },
+    });
+
+    const posterView = await app.inject({ method: "GET", url: `/bookings/${booking.id}`, headers: { "x-user-id": POSTER } });
+    expect(posterView.json().viewerRating).toBe(4);
+    const posterList = await app.inject({ method: "GET", url: "/bookings/my?role=poster", headers: { "x-user-id": POSTER } });
+    expect(posterList.json().find((b: { id: string }) => b.id === booking.id).viewerRating).toBe(4);
+    const resolverView = await app.inject({ method: "GET", url: `/bookings/${booking.id}`, headers: { "x-user-id": RESOLVER } });
+    expect(resolverView.json().viewerRating).toBeNull();
+  });
+
   it("omits feedbackText fine (optional field)", async () => {
     const { app } = setup();
     const booking = await acceptBookAndComplete(app);
