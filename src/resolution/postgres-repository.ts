@@ -2,6 +2,7 @@ import { Pool } from "pg";
 import {
   Booking,
   BookingFilters,
+  PaymentMethod,
   BookingStatus,
   CreateBookingInput,
   CreateRatingInput,
@@ -26,6 +27,7 @@ interface RequestRow {
   resolver_user_id: string;
   duration_mins: number;
   amount_cents: number;
+  payment_method: PaymentMethod;
   proposed_slots: string[];
   status: ResolutionRequestStatus;
   accepted_slot_at: string | null;
@@ -42,6 +44,7 @@ interface BookingRow {
   slot_at: string;
   duration_mins: number;
   amount_cents: number;
+  payment_method: PaymentMethod;
   payment_id: string | null;
   provider_room_id: string | null;
   join_url: string | null;
@@ -70,6 +73,7 @@ function toRequest(row: RequestRow): ResolutionRequest {
     resolverUserId: row.resolver_user_id,
     durationMins: row.duration_mins,
     amountCents: row.amount_cents,
+    paymentMethod: row.payment_method,
     proposedSlots: row.proposed_slots,
     status: row.status,
     acceptedSlotAt: row.accepted_slot_at,
@@ -88,6 +92,7 @@ function toBooking(row: BookingRow): Booking {
     slotAt: row.slot_at,
     durationMins: row.duration_mins,
     amountCents: row.amount_cents,
+    paymentMethod: row.payment_method,
     paymentId: row.payment_id,
     providerRoomId: row.provider_room_id,
     joinUrl: row.join_url,
@@ -119,10 +124,10 @@ export class PostgresResolutionRepository implements ResolutionRepository {
   async createRequest(input: CreateResolutionRequestInput): Promise<ResolutionRequest> {
     try {
       const result = await this.pool.query<RequestRow>(
-        `INSERT INTO resolution_requests (doubt_id, resolver_user_id, duration_mins, amount_cents, proposed_slots)
-         VALUES ($1, $2, $3, $4, $5)
+        `INSERT INTO resolution_requests (doubt_id, resolver_user_id, duration_mins, amount_cents, proposed_slots, payment_method)
+         VALUES ($1, $2, $3, $4, $5, $6)
          RETURNING *`,
-        [input.doubtId, input.resolverUserId, input.durationMins, input.amountCents, JSON.stringify(input.proposedSlots)],
+        [input.doubtId, input.resolverUserId, input.durationMins, input.amountCents, JSON.stringify(input.proposedSlots), input.paymentMethod ?? "money"],
       );
       return toRequest(result.rows[0]);
     } catch (err) {
@@ -179,8 +184,8 @@ export class PostgresResolutionRepository implements ResolutionRepository {
       }
 
       const bookingResult = await client.query<BookingRow>(
-        `INSERT INTO bookings (doubt_id, resolution_request_id, poster_user_id, resolver_user_id, slot_at, duration_mins, amount_cents)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO bookings (doubt_id, resolution_request_id, poster_user_id, resolver_user_id, slot_at, duration_mins, amount_cents, payment_method)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING *`,
         [
           bookingInput.doubtId,
@@ -190,6 +195,7 @@ export class PostgresResolutionRepository implements ResolutionRepository {
           bookingInput.slotAt,
           bookingInput.durationMins,
           bookingInput.amountCents,
+          bookingInput.paymentMethod ?? "money",
         ],
       );
 
@@ -290,6 +296,14 @@ export class PostgresResolutionRepository implements ResolutionRepository {
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const result = await this.pool.query<BookingRow>(`SELECT * FROM bookings ${where} ORDER BY created_at DESC`, params);
+    return result.rows.map(toBooking);
+  }
+
+  async listRecentBookingsForPoster(posterUserId: string, limit: number): Promise<Booking[]> {
+    const result = await this.pool.query<BookingRow>(
+      `SELECT * FROM bookings WHERE poster_user_id = $1 ORDER BY created_at DESC LIMIT $2`,
+      [posterUserId, limit],
+    );
     return result.rows.map(toBooking);
   }
 

@@ -1,4 +1,5 @@
-import { formatRupees } from "./money.js";
+import { formatPrice } from "./money.js";
+import { ParentAlerts } from "./parents/alerts.js";
 import Fastify, { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { logger } from "./logger.js";
 import { clock } from "./clock.js";
@@ -63,6 +64,7 @@ interface CreateRequestBody {
   doubtId?: string;
   durationMins?: number;
   amountCents?: number;
+  paymentMethod?: string;
   proposedSlots?: string[];
 }
 
@@ -100,6 +102,7 @@ export function buildApp(
   internalServiceToken: string | undefined = process.env.INTERNAL_SERVICE_TOKEN,
   userClient: UserClient = new FakeUserClient(),
 ): FastifyInstance {
+  const parentAlerts = new ParentAlerts(userClient, notificationClient);
   const app = Fastify(
     process.env.NODE_ENV === "test"
       ? { logger: false }
@@ -125,6 +128,43 @@ export function buildApp(
   });
 
   app.get("/healthz", async () => ({ status: "ok" }));
+
+  // one booking for another service (ai-notes-service checks it before making an answer clip)
+  app.get<{ Params: { id: string } }>("/internal/bookings/:id", async (request, reply) => {
+    const booking = await resolutionRepository.getBookingById(request.params.id);
+    if (!booking) return reply.code(404).send({ error: "booking not found" });
+    return {
+      id: booking.id,
+      doubtId: booking.doubtId,
+      posterUserId: booking.posterUserId,
+      resolverUserId: booking.resolverUserId,
+      providerRoomId: booking.providerRoomId,
+      status: booking.status,
+      durationMins: booking.durationMins,
+    };
+  });
+
+  // a learner's recent sessions for their linked parent's view (user-service composes it)
+  app.get<{ Params: { id: string }; Querystring: { limit?: string } }>("/internal/users/:id/bookings", async (request) => {
+    const limit = Math.min(Math.max(Number(request.query.limit) || 10, 1), 50);
+    const bookings = await resolutionRepository.listRecentBookingsForPoster(request.params.id, limit);
+    let titles = new Map<string, string>();
+    try {
+      titles = await doubtClient.titlesByIds([...new Set(bookings.map((b) => b.doubtId))]);
+    } catch (err) {
+      request.log.warn({ err }, "doubt titles unavailable, sessions listed without them");
+    }
+    return bookings.map((b) => ({
+      id: b.id,
+      scheduledAt: b.slotAt,
+      durationMins: b.durationMins,
+      amountCents: b.amountCents,
+      paymentMethod: b.paymentMethod,
+      status: b.status,
+      resolverUserId: b.resolverUserId,
+      doubtTitle: titles.get(b.doubtId) ?? null,
+    }));
+  });
 
   // gated on the shared internal-service token, never the end-user identity header -- same
   // pattern as every other service's /internal/ routes
@@ -189,7 +229,12 @@ export function buildApp(
       return reply.code(401).send({ error: "missing X-User-Id header" });
     }
 
-    const { doubtId, durationMins, amountCents, proposedSlots } = request.body ?? {};
+    const { doubtId, durationMins, proposedSlots, paymentMethod = "money" } = request.body ?? {};
+    if (paymentMethod !== "money" && paymentMethod !== "credits") {
+      return reply.code(400).send({ error: "paymentMethod must be money or credits" });
+    }
+    // teach-to-learn: a credits offer costs one credit per minute, so the price is never chosen
+    const amountCents = paymentMethod === "credits" ? durationMins : request.body?.amountCents;
     if (!doubtId || durationMins === undefined || amountCents === undefined || proposedSlots === undefined) {
       return reply.code(400).send({ error: "doubtId, durationMins, amountCents and proposedSlots are required" });
     }
@@ -227,6 +272,7 @@ export function buildApp(
         resolverUserId: callerUserId,
         durationMins,
         amountCents,
+        paymentMethod,
         proposedSlots: validSlots,
       });
     } catch (err) {
@@ -255,7 +301,7 @@ export function buildApp(
         referenceType: "resolutionRequest",
         referenceId: created.id,
         title: "New resolution request",
-        body: `${resolverName} wants to resolve "${doubt.title}": ${durationMins} min for ${formatRupees(amountCents)}`,
+        body: `${resolverName} wants to resolve "${doubt.title}": ${durationMins} min for ${formatPrice(amountCents, paymentMethod)}`,
       });
     } catch (err) {
       request.log.warn({ requestId: created.id, err }, "notification failed, request still created");
@@ -350,6 +396,7 @@ export function buildApp(
           slotAt: chosenSlot,
           durationMins: resolutionRequest.durationMins,
           amountCents: resolutionRequest.amountCents,
+          paymentMethod: resolutionRequest.paymentMethod,
         });
       } catch (err) {
         // relies on the DB's partial unique index to actually catch this race -- app-layer
@@ -379,6 +426,7 @@ export function buildApp(
           referenceType: "booking",
           referenceId: booking.id,
           recipientUserId: booking.resolverUserId,
+          currency: resolutionRequest.paymentMethod === "credits" ? "CREDITS" : "INR",
         });
         const withPayment = await resolutionRepository.setBookingPaymentId(booking.id, paymentId);
 
@@ -447,6 +495,8 @@ export function buildApp(
       } catch (err) {
         request.log.warn({ bookingId: booking.id, err }, "notification failed, booking still accepted");
       }
+
+      await parentAlerts.bookingConfirmed(finalBooking, doubt.title, request.log);
 
       request.log.info({ bookingId: booking.id, requestId: resolutionRequest.id }, "resolution request accepted");
       return reply.send(finalBooking);

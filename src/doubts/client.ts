@@ -17,6 +17,8 @@ export interface DoubtClient {
   // meeting room) then fails -- see revertAcceptedRequest. Never throws on "already open" (the
   // route is idempotent); real failures still throw, same as every other method here.
   reopenDoubt(id: string): Promise<void>;
+  // id and title for many doubts in one call; unknown ids are left out
+  titlesByIds(ids: string[]): Promise<Map<string, string>>;
 }
 
 const REQUEST_TIMEOUT_MS = 2000;
@@ -31,6 +33,19 @@ export class HttpDoubtClient implements DoubtClient {
   constructor(baseUrl = process.env.DOUBT_SERVICE_URL ?? "", internalToken = process.env.INTERNAL_SERVICE_TOKEN ?? "") {
     this.baseUrl = baseUrl;
     this.internalToken = internalToken;
+  }
+
+  async titlesByIds(ids: string[]): Promise<Map<string, string>> {
+    if (ids.length === 0) return new Map();
+    const res = await fetch(new URL("/internal/doubts/titles", this.baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Internal-Service-Token": this.internalToken },
+      body: JSON.stringify({ ids }),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`doubt service returned ${res.status} fetching titles`);
+    const body = (await res.json()) as { doubts: { id: string; title: string }[] };
+    return new Map(body.doubts.map((d) => [d.id, d.title]));
   }
 
   async getDoubt(id: string): Promise<Doubt | null> {
@@ -97,6 +112,15 @@ export class FakeDoubtClient implements DoubtClient {
 
   async getDoubt(id: string): Promise<Doubt | null> {
     return this.doubts.get(id) ?? null;
+  }
+
+  async titlesByIds(ids: string[]): Promise<Map<string, string>> {
+    const titles = new Map<string, string>();
+    for (const id of ids) {
+      const doubt = this.doubts.get(id);
+      if (doubt) titles.set(id, doubt.title);
+    }
+    return titles;
   }
 
   async closeDoubt(id: string): Promise<void> {
