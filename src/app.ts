@@ -141,6 +141,7 @@ export function buildApp(
       providerRoomId: booking.providerRoomId,
       status: booking.status,
       durationMins: booking.durationMins,
+      completedAt: booking.completedAt,
     };
   });
 
