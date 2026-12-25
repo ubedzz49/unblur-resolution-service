@@ -7,6 +7,8 @@ export interface UserClient {
   // used to enrich notification copy ("X wants to resolve your doubt") -- never blocks the
   // calling flow if it fails, callers are expected to fall back to a generic message
   getUsersByIds(userIds: string[]): Promise<PublicUserSummary[]>;
+  // ids of the parent accounts linked to this user (empty for almost everyone)
+  parentIdsOf(userId: string): Promise<string[]>;
 }
 
 const REQUEST_TIMEOUT_MS = 2000;
@@ -36,11 +38,26 @@ export class HttpUserClient implements UserClient {
       clearTimeout(timeout);
     }
   }
+
+  async parentIdsOf(userId: string): Promise<string[]> {
+    const res = await fetch(new URL(`/internal/users/${encodeURIComponent(userId)}/parents`, this.baseUrl), {
+      headers: { "X-Internal-Service-Token": this.internalToken },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`user service returned ${res.status} fetching parents`);
+    const body = (await res.json()) as { parents: { parentUserId: string }[] };
+    return body.parents.map((p) => p.parentUserId);
+  }
 }
 
 // test-only
 export class FakeUserClient implements UserClient {
   public usersById = new Map<string, PublicUserSummary>();
+  public parentsByChild = new Map<string, string[]>();
+
+  async parentIdsOf(userId: string): Promise<string[]> {
+    return this.parentsByChild.get(userId) ?? [];
+  }
 
   async getUsersByIds(userIds: string[]): Promise<PublicUserSummary[]> {
     return userIds.map((id) => this.usersById.get(id)).filter((u): u is PublicUserSummary => Boolean(u));
