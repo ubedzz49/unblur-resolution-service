@@ -129,6 +129,21 @@ export function buildApp(
 
   app.get("/healthz", async () => ({ status: "ok" }));
 
+  // one booking for another service (ai-notes-service checks it before making an answer clip)
+  app.get<{ Params: { id: string } }>("/internal/bookings/:id", async (request, reply) => {
+    const booking = await resolutionRepository.getBookingById(request.params.id);
+    if (!booking) return reply.code(404).send({ error: "booking not found" });
+    return {
+      id: booking.id,
+      doubtId: booking.doubtId,
+      posterUserId: booking.posterUserId,
+      resolverUserId: booking.resolverUserId,
+      providerRoomId: booking.providerRoomId,
+      status: booking.status,
+      durationMins: booking.durationMins,
+    };
+  });
+
   // a learner's recent sessions for their linked parent's view (user-service composes it)
   app.get<{ Params: { id: string }; Querystring: { limit?: string } }>("/internal/users/:id/bookings", async (request) => {
     const limit = Math.min(Math.max(Number(request.query.limit) || 10, 1), 50);
