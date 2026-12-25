@@ -145,7 +145,7 @@ describe("GET /internal/bookings/:id", () => {
     const { accepted } = await offerAndAccept(app, { amountCents: 5000 });
     const id = accepted.json().id;
     const res = await app.inject({ method: "GET", url: `/internal/bookings/${id}`, headers: { "x-internal-service-token": TOKEN } });
-    expect(res.json()).toMatchObject({ id, posterUserId: POSTER, resolverUserId: RESOLVER, doubtId: DOUBT_ID, status: "scheduled" });
+    expect(res.json()).toMatchObject({ id, posterUserId: POSTER, resolverUserId: RESOLVER, doubtId: DOUBT_ID, status: "scheduled", completedAt: null });
     expect((await app.inject({ method: "GET", url: `/internal/bookings/${id}` })).statusCode).toBe(401);
     expect((await app.inject({ method: "GET", url: "/internal/bookings/missing", headers: { "x-internal-service-token": TOKEN } })).statusCode).toBe(404);
   });
