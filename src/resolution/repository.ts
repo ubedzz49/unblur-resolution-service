@@ -1,6 +1,8 @@
 export type ResolutionRequestStatus = "pending" | "accepted" | "rejected";
 // missed: the slot passed and the resolver didn't attend enough of it, so the poster was refunded
 export type BookingStatus = "scheduled" | "completed" | "cancelled" | "missed";
+// money: amountCents is paise. credits: amountCents is a number of teach-to-learn credits.
+export type PaymentMethod = "money" | "credits";
 
 export interface ResolutionRequest {
   id: string;
@@ -8,6 +10,7 @@ export interface ResolutionRequest {
   resolverUserId: string;
   durationMins: number;
   amountCents: number;
+  paymentMethod: PaymentMethod;
   proposedSlots: string[];
   status: ResolutionRequestStatus;
   acceptedSlotAt: string | null;
@@ -20,6 +23,7 @@ export interface CreateResolutionRequestInput {
   resolverUserId: string;
   durationMins: number;
   amountCents: number;
+  paymentMethod?: PaymentMethod;
   proposedSlots: string[];
 }
 
@@ -32,6 +36,7 @@ export interface Booking {
   slotAt: string;
   durationMins: number;
   amountCents: number;
+  paymentMethod: PaymentMethod;
   paymentId: string | null;
   providerRoomId: string | null;
   joinUrl: string | null;
@@ -71,6 +76,7 @@ export interface CreateBookingInput {
   slotAt: string;
   durationMins: number;
   amountCents: number;
+  paymentMethod?: PaymentMethod;
 }
 
 export interface ResolutionRequestFilters {
@@ -134,6 +140,8 @@ export interface ResolutionRepository {
   setBookingAttendance(bookingId: string, attendedSeconds: number, attendanceRatio: number): Promise<Booking | null>;
   getBookingById(id: string): Promise<Booking | null>;
   listBookings(filters: BookingFilters): Promise<Booking[]>;
+  // a learner's most recent bookings, newest first (the parent view)
+  listRecentBookingsForPoster(posterUserId: string, limit: number): Promise<Booking[]>;
   completeBooking(id: string): Promise<Booking | null>;
   cancelBooking(id: string): Promise<Booking | null>;
   markBookingMissed(id: string): Promise<Booking | null>;
@@ -168,6 +176,7 @@ export class InMemoryResolutionRepository implements ResolutionRepository {
       resolverUserId: input.resolverUserId,
       durationMins: input.durationMins,
       amountCents: input.amountCents,
+      paymentMethod: input.paymentMethod ?? "money",
       proposedSlots: input.proposedSlots,
       status: "pending",
       acceptedSlotAt: null,
@@ -222,6 +231,7 @@ export class InMemoryResolutionRepository implements ResolutionRepository {
       slotAt: bookingInput.slotAt,
       durationMins: bookingInput.durationMins,
       amountCents: bookingInput.amountCents,
+      paymentMethod: bookingInput.paymentMethod ?? "money",
       paymentId: null,
       providerRoomId: null,
       joinUrl: null,
@@ -291,6 +301,13 @@ export class InMemoryResolutionRepository implements ResolutionRepository {
       .filter((b) => (filters.resolverUserId ? b.resolverUserId === filters.resolverUserId : true))
       .filter((b) => (filters.status ? b.status === filters.status : true))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async listRecentBookingsForPoster(posterUserId: string, limit: number): Promise<Booking[]> {
+    return Array.from(this.bookings.values())
+      .filter((b) => b.posterUserId === posterUserId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
   }
 
   async completeBooking(id: string): Promise<Booking | null> {

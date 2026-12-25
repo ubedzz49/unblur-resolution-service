@@ -8,6 +8,8 @@ export interface CollectPaymentInput {
   // derive this from referenceType/referenceId alone (it doesn't know about bookings), so the
   // caller (this service) must supply it
   recipientUserId: string;
+  // INR unless the session is paid in teach-to-learn credits
+  currency?: "INR" | "CREDITS";
 }
 
 // the payment was never completed (still pending), so there is nothing to refund
